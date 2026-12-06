@@ -268,37 +268,99 @@ class LossHistory(Callback):
     """Record batch-averaged epoch components for a local experiment report."""
 
     def __init__(self) -> None:
+        self.before = None
+        self.start_step = 0
         self.epochs = []
-        self._values = []
+        self._epoch = None
+        self._sums = {}
+        self._batches = 0
+
+    def state_dict(self) -> dict:
+        return {
+            "before": self.before,
+            "start_step": self.start_step,
+            "epochs": self.epochs,
+            "epoch": self._epoch,
+            "sums": self._sums,
+            "batches": self._batches,
+        }
+
+    def load_state_dict(self, state_dict: dict) -> None:
+        self.before = state_dict["before"]
+        self.start_step = state_dict["start_step"]
+        self.epochs = state_dict["epochs"]
+        self._epoch = state_dict["epoch"]
+        self._sums = state_dict["sums"]
+        self._batches = state_dict["batches"]
+
+    def _read_legacy_report(self, checkpoint: Path, train, val, method: str) -> None:
+        """Recover metrics when an older final checkpoint has a matching report."""
+        path = checkpoint.with_name("results.json")
+        if checkpoint.name != "final.ckpt" or not path.is_file():
+            return
+        try:
+            prior = json.loads(path.read_text())
+        except json.JSONDecodeError:
+            return
+        if not isinstance(prior, dict):
+            return
+        data = prior.get("data", {})
+        config = prior.get("config", {})
+        # Older resumed reports measured their baseline at an unrecorded step.
+        start = prior.get("history_start_step", None if config.get("resume") else 0)
+        if (
+            start is not None
+            and prior.get("global_step") == self.start_step
+            and config.get("method", "levljepa") == method
+            and data.get("train_image_hashes") == train.fingerprints
+            and data.get("val_image_hashes") == val.fingerprints
+            and isinstance(prior.get("before"), dict)
+            and isinstance(prior.get("epochs"), list)
+        ):
+            self.before = prior["before"]
+            self.epochs = prior["epochs"]
+            self.start_step = start
+
+    def _set_data_epoch(self, trainer) -> None:
+        # Lightning can replay an empty epoch on step-limited resume. This example
+        # takes one optimizer step per batch, so the data and report share this clock.
+        epoch = trainer.global_step // trainer.num_training_batches
+        trainer.train_dataloader.dataset.epoch = epoch
+        if self._epoch != epoch:
+            self._record_epoch()
+            self._epoch = epoch
+
+    def on_train_start(self, trainer, pl_module) -> None:
+        self._set_data_epoch(trainer)
 
     def on_train_epoch_start(self, trainer, pl_module) -> None:
         if not pl_module.training:
             raise RuntimeError(
                 "Training started in eval mode; restore model.train() after evaluation"
             )
-        trainer.train_dataloader.dataset.epoch = trainer.current_epoch
-        self._values = []
+        self._set_data_epoch(trainer)
 
     def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx) -> None:
-        self._values.append(
-            {
-                key: float(outputs[key].detach())
-                for key in ("loss", "prediction_loss", "sigreg_vision", "sigreg_text")
-                if key in outputs
-            }
-        )
+        for key in ("loss", "prediction_loss", "sigreg_vision", "sigreg_text"):
+            if key in outputs:
+                self._sums[key] = self._sums.get(key, 0.0) + float(
+                    outputs[key].detach()
+                )
+        self._batches += 1
 
     def on_train_epoch_end(self, trainer, pl_module) -> None:
-        if self._values:
+        self._record_epoch()
+
+    def _record_epoch(self) -> None:
+        if self._batches:
             self.epochs.append(
                 {
-                    "epoch": trainer.current_epoch,
-                    **{
-                        key: sum(row[key] for row in self._values) / len(self._values)
-                        for key in self._values[0]
-                    },
+                    "epoch": self._epoch,
+                    **{key: value / self._batches for key, value in self._sums.items()},
                 }
             )
+            self._sums = {}
+            self._batches = 0
             print(json.dumps(self.epochs[-1]), flush=True)
 
 
@@ -378,6 +440,63 @@ def evaluate(
     return result
 
 
+def _scheduler_plan(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+    total_steps: int | None,
+    checkpoint: dict | None,
+) -> dict | None:
+    """Match the requested schedule to the state Lightning will restore."""
+    warmup = bool(args.warmup_steps or args.warmup_fraction)
+    saved = None
+    if checkpoint is not None:
+        states = checkpoint.get("lr_schedulers", [])
+        if len(states) != 1:
+            parser.error("resume requires a full checkpoint with one LR scheduler")
+        saved = states[0]
+        if ("warmup_steps" in saved) != warmup:
+            parser.error("resume must use the checkpoint's scheduler family")
+    if total_steps is None:
+        return None  # Epoch budgets depend on the actual number of complete batches.
+    if warmup:
+        warmup_steps = args.warmup_steps or max(
+            1, int(total_steps * args.warmup_fraction)
+        )
+        if warmup_steps >= total_steps:
+            parser.error("warmup must leave at least one decay step")
+        family = "LinearWarmupCosineAnnealingLR"
+        settings = {
+            "max_steps": total_steps,
+            "warmup_steps": warmup_steps,
+            "warmup_start_lr": args.warmup_start_lr
+            if args.warmup_start_lr is not None
+            else args.lr * 0.01,
+            "eta_min": args.lr * 0.1,
+        }
+    else:
+        family = "CosineAnnealingLR"
+        settings = {"T_max": total_steps, "eta_min": 0.0}
+    if saved is not None:
+        for key, expected in settings.items():
+            value = saved.get(key)
+            if value is None or not math.isclose(value, expected, rel_tol=1e-12):
+                parser.error(
+                    f"resume scheduler {key} mismatch: checkpoint {value}, requested {expected}"
+                )
+        base_lrs = saved.get("base_lrs", [])
+        if not base_lrs or not all(
+            math.isclose(lr, args.lr, rel_tol=1e-12) for lr in base_lrs
+        ):
+            parser.error(
+                f"resume scheduler peak LR mismatch: checkpoint {base_lrs}, requested {args.lr}"
+            )
+        if checkpoint["global_step"] >= total_steps:
+            parser.error(
+                f"no training steps remaining: checkpoint is at step {checkpoint['global_step']} of {total_steps}"
+            )
+    return {"type": family, **settings}
+
+
 def main() -> None:
     """Train through Manager and save local metrics plus a resumable checkpoint."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -444,7 +563,9 @@ def main() -> None:
     )
     parser.add_argument("--accelerator", choices=("auto", "cpu", "gpu"), default="auto")
     parser.add_argument(
-        "--resume", type=Path, help="Full local .ckpt, resumes optimizer and step"
+        "--resume",
+        type=Path,
+        help="Resume a full local checkpoint into a fresh output directory",
     )
     args = parser.parse_args()
     if args.profile == "base":
@@ -489,23 +610,23 @@ def main() -> None:
         parser.error("sample counts, epochs, layers and threads must be positive")
     resume_checkpoint = None
     if args.resume:
+        args.resume = args.resume.resolve()
         resume_checkpoint = torch.load(
-            args.resume.resolve(), map_location="cpu", weights_only=False
+            args.resume, map_location="cpu", weights_only=False
         )
-        saved_schedulers = resume_checkpoint.get("lr_schedulers", [])
-        if saved_schedulers:
-            saved_warmup = "warmup_steps" in saved_schedulers[0]
-            if saved_warmup != bool(args.warmup_fraction or args.warmup_steps):
-                parser.error(
-                    "resume must use the checkpoint's scheduler family: "
-                    "set --warmup-fraction or --warmup-steps for warmup checkpoints, "
-                    "or neither for the original cosine-only checkpoints"
-                )
-    if not args.resume and any(
-        (args.output / name).exists() for name in ("results.json", "final.ckpt")
+    scheduler = _scheduler_plan(parser, args, args.max_steps, resume_checkpoint)
+    protocol_path = args.output / "protocol.json"
+    if any(
+        path.exists()
+        for path in (
+            protocol_path,
+            args.output / "results.json",
+            args.output / "final.ckpt",
+        )
     ):
-        parser.error("output contains a completed run; choose a new directory")
-    args.output.mkdir(parents=True, exist_ok=True)
+        parser.error(
+            "output contains an existing run; choose a fresh --output directory"
+        )
     torch.set_num_threads(args.threads)
     pl.seed_everything(args.seed, workers=True)
     spt.set(
@@ -592,6 +713,9 @@ def main() -> None:
         num_workers=args.workers,
         generator=torch.Generator().manual_seed(args.seed),
     )
+    total_steps = args.max_steps or len(train_loader) * args.epochs
+    if scheduler is None:
+        scheduler = _scheduler_plan(parser, args, total_steps, resume_checkpoint)
     # Reduced randomly initialized ViT/GPT-2 retain the reference encoder families.
     vision = (
         timm.create_model(
@@ -623,28 +747,11 @@ def main() -> None:
             embd_pdrop=0.0,
         )
     )
-    optim = {"optimizer": {"type": "AdamW", "lr": args.lr, "weight_decay": 0.01}}
-    total_steps = args.max_steps or len(train_loader) * args.epochs
-    if args.warmup_fraction or args.warmup_steps:
-        warmup_steps = args.warmup_steps or max(
-            1, int(total_steps * args.warmup_fraction)
-        )
-        if warmup_steps >= total_steps:
-            parser.error("warmup must leave at least one decay step")
-        optim.update(
-            scheduler={
-                "type": "LinearWarmupCosineAnnealingLR",
-                "warmup_steps": warmup_steps,
-                "max_steps": total_steps,
-                "warmup_start_lr": (
-                    args.warmup_start_lr
-                    if args.warmup_start_lr is not None
-                    else args.lr * 0.01
-                ),
-                "eta_min": args.lr * 0.1,
-            },
-            interval="step",
-        )
+    optim = {
+        "optimizer": {"type": "AdamW", "lr": args.lr, "weight_decay": 0.01},
+        "scheduler": scheduler,
+        "interval": "step",
+    }
     model = spt.LeVLJEPA(
         vision_encoder=vision,
         text_encoder=text,
@@ -686,8 +793,21 @@ def main() -> None:
         and shared.hexdigest() != args.expected_shared_sha256
     ):
         raise ValueError("shared initializer SHA256 mismatch; training was not started")
-    (args.output / "protocol.json").write_text(
-        json.dumps(
+    history = LossHistory()
+    checkpoint_has_history = False
+    if resume_checkpoint is not None:
+        model.load_state_dict(resume_checkpoint["state_dict"])
+        history.start_step = resume_checkpoint["global_step"]
+        checkpoint_has_history = history.state_key in resume_checkpoint.get(
+            "callbacks", {}
+        )
+        del resume_checkpoint
+        if not checkpoint_has_history:
+            history._read_legacy_report(args.resume, train, val, args.method)
+    args.output.mkdir(parents=True, exist_ok=True)
+    # Exclusive creation also protects runs started concurrently with the same output.
+    with protocol_path.open("x") as stream:
+        json.dump(
             {
                 "config": {
                     key: str(value) if isinstance(value, Path) else value
@@ -706,18 +826,16 @@ def main() -> None:
                 else None,
                 "selection": "fixed final checkpoint; validation is development data",
             },
+            stream,
             indent=2,
         )
-        + "\n"
-    )
-    if resume_checkpoint is not None:
-        model.load_state_dict(resume_checkpoint["state_dict"])
+        stream.write("\n")
     device = torch.device(
         "cuda" if args.accelerator != "cpu" and torch.cuda.is_available() else "cpu"
     )
     model.to(device)
-    before = evaluate(model, val_loader, device, args.precision)
-    history = LossHistory()
+    if not checkpoint_has_history and history.before is None:
+        history.before = evaluate(model, val_loader, device, args.precision)
     trainer = pl.Trainer(
         max_epochs=-1 if args.max_steps else args.epochs,
         max_steps=args.max_steps or -1,
@@ -737,7 +855,7 @@ def main() -> None:
         module=model,
         data=spt.data.DataModule(train=train_loader, val=val_loader),
         seed=args.seed,
-        ckpt_path=str(args.resume.resolve()) if args.resume else None,
+        ckpt_path=str(args.resume) if args.resume else None,
         weights_only=False,
     )()
     # Lightning teardown moves the model to CPU before this external evaluation.
@@ -783,7 +901,8 @@ def main() -> None:
             "lightning": pl.__version__,
             "timm": timm.__version__,
         },
-        "before": before,
+        "history_start_step": history.start_step,
+        "before": history.before,
         "after": after,
         "epochs": history.epochs,
         "global_step": trainer.global_step,
@@ -792,7 +911,11 @@ def main() -> None:
     (args.output / "results.json").write_text(json.dumps(report, indent=2) + "\n")
     print(
         json.dumps(
-            {"before": before, "after": after, "global_step": trainer.global_step},
+            {
+                "before": history.before,
+                "after": after,
+                "global_step": trainer.global_step,
+            },
             indent=2,
         )
     )

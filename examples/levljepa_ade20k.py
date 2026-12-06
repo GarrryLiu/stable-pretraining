@@ -279,7 +279,7 @@ def main() -> None:
         },
     )
     spt.set(
-        cache_dir=str(a.output / "cache"),
+        cache_dir=str((a.output / "cache").resolve()),
         progress_bar="none",
         cleanup={"checkpoints": True},
     )

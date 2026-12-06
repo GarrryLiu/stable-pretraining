@@ -5,24 +5,6 @@ Without Negatives** as a reusable method and composable forward function.
 It follows the [official implementation](https://github.com/MLO-lab/LeVLJEPA)
 at revision `1fd6545c38407f0ab98af3e59070df483914e92b`.
 
-## Components
-
-| Requirement | Implementation | Verification |
-|---|---|---|
-| Image and text encoders | User-supplied modules; no compulsory model downloads | Offline tiny encoders, real ViT/GPT-2 example |
-| Separate marginal projections | BN/GELU hidden layers and linear outputs | Feature shape and encoder gradient tests |
-| Bidirectional prediction | Vision predicts detached text; text predicts detached vision | Independent objective/gradient comparison |
-| Anti-collapse regularization | Sliced Epps–Pulley SIGReg on each marginal | Quadrature formula, collapsed inputs, bf16 tests |
-| Framework integration | `LeVLJEPA(Module)`, `forward.levljepa`, `LeVLJEPALoss` | Dict API, composable-forward equivalence, exports |
-| Training and resume | Standard Module optimizer configuration and Manager | Real optimizer steps and full checkpoint resume |
-| Distributed behavior | Shared projection directions; differentiable global moments | Two-process gloo gradient comparison test |
-| Data and evaluation | Existing Flickr8k image-level train/validation splits | Exact image overlap rejection; held-out retrieval |
-| Documentation | Method catalog, API exports and this guide | Ruff, import tests and diff checks |
-
-The reduced examples validate training and frozen-feature evaluation, not
-DataComp-scale pretraining or published checkpoint quality. The ADE20K probe
-is a disclosed reduced protocol, not an exact reproduction of the paper.
-
 ## Objective and gradients
 
 For image/text encoder outputs, separate pre-projection heads produce `v` and
@@ -68,26 +50,9 @@ time distributed detection and collective-return handling cannot provide the
 runtime and autograd behavior needed here; a private regularizer implements
 the same statistic with explicit distributed semantics.
 
-## Framework reuse
-
-`LeVLJEPA` inherits `spt.Module` and supplies the method forward function;
-training, optimization and checkpoint resume use the existing Module/Manager
-path. Projection and predictor heads use the framework's `backbone.MLP`
-with BatchNorm/GELU. Zero-dropout modules are omitted to retain the existing
-LeVLJEPA checkpoint parameter names. Three state-layout regression cases
-cover linear, one-hidden-layer and two-hidden-layer heads.
-
-The example's `LossHistory` callback records epoch component means for its
-JSON report and updates the caption dataset epoch. It does not stop training,
-replace EarlyStopping, implement optimization, or implement checkpoint saving.
-The small dataset adapter supplies Flickr8k-specific EOS, caption selection
-and image-identity checks. Its CLIP control reuses the paired encoder forward
-and existing `CLIPLoss`; no separate training framework is introduced. This is
-a locally trained CLIP-style control, not teacher-provided scores or a pretrained
-OpenAI CLIP checkpoint. The upstream CLIP loss source is unchanged. Both methods
-use the same randomly initialized reduced encoders and update budget, although
-LeVLJEPA adds cross-modal predictors and therefore has more parameters. Equal sample/update budgets do not imply equal FLOPs. Exploratory validation
-searches must disclose each method's candidate budget separately.
+The implementation uses the framework MLP for the marginal and predictor heads.
+Predictor dropout defaults to zero and can be set independently of the marginal heads.
+The prediction term follows the pinned reference code’s elementwise-mean MSE.
 
 ## API
 
@@ -117,33 +82,23 @@ To compose `spt.Module` directly, use `forward=spt.forward.levljepa` and attach
 `vision_encoder`, `text_encoder`, `vision_pre_proj`, `text_pre_proj`,
 `projector_vision`, `projector_text`, and `levljepa_loss` as attributes.
 
-## Existing data and reduced training recipe
+## Flickr8k example
 
-The example uses [jxie/flickr8k](https://huggingface.co/datasets/jxie/flickr8k),
-revision `56f58c967835f7c508d684f36bd7897cca9d7634`. It contains 6,000 train,
-1,000 validation and 1,000 test images, with five caption columns. The earlier reduced
-experiments use only `caption_0` and seeded subsets of the existing train and
-validation splits, without using the test split. The full-data follow-up below
-also evaluates an independent test split. No new dataset wrapper is added
-to `stable-datasets`. Exact pixel-duplicate images are removed within subsets,
-and any exact train/validation image overlap raises an error. Near-duplicates
-are not exhaustively detected. The dataset mirror's card is incomplete; use
-the original Flickr8k terms for any redistribution. No dataset is bundled here.
-
-The model uses randomly initialized reduced ViT and GPT-2 encoders, smaller
-projection/predictor heads, 64-pixel inputs, and shorter captions. This retains
-the method's two encoder families and objective while keeping local validation
-practical. It is not the published tiny/base architecture recipe.
+The reduced example trains randomly initialized ViT and GPT-2 encoders through
+`spt.Manager`. It draws seeded subsets from the train and validation splits of
+`jxie/flickr8k` at revision `56f58c967835f7c508d684f36bd7897cca9d7634`.
+For the paired CLIP control, use `--method clip` with the same seed and a fresh
+output directory. Both methods share the encoder and marginal projection
+architecture. CLIP uses the framework's `CLIPLoss` at temperature 0.07.
+LeVLJEPA adds two cross-modal predictors.
 
 ```bash
-pip install -e . pytest ruff
 python examples/levljepa_flickr8k.py \
   --train-samples 1024 --val-samples 256 --epochs 30 --seed 42 \
-  --accelerator cpu --output outputs/levljepa-flickr8k-seed42
+  --accelerator cpu --output runs/levljepa-flickr8k-seed42
 ```
 
-The first run downloads the existing dataset and GPT-2 **tokenizer**, not model
-weights. `--train-parquet` and `--val-parquet` accept already downloaded Flickr8k
+The first run downloads the dataset and GPT-2 tokenizer. `--train-parquet` and `--val-parquet` accept already downloaded Flickr8k
 shards with the same schema; `--train-parquet` can take multiple shard paths.
 `--tokenizer` also accepts a local directory.
 
@@ -152,93 +107,50 @@ training image uses one of its five captions per epoch, seeded by the run seed,
 epoch and image index. Caption choices are independent of model RNG consumption
 and repeat across objectives for identical image ordering. Validation keeps
 `caption_0`; image identity, rather than caption rows, defines the data split.
-The example uses zero-worker data loaders so epoch updates reach the dataset.
 
-The script records before/after image-to-text and text-to-image retrieval R@1
-and R@5 over the full validation gallery, random R@1, feature standard
-deviations, epoch loss components, configuration, selected image hashes,
-software versions, and the final step in `results.json`. Retrieval compares
-each predictor to targets in the opposite modality. Positives are the paired
-image identity; two different images sharing a caption are not merged. Earlier
-first-caption experiment records used caption-string equality; their recorded
-values are retained as historical results under that older rule. The full
-1,000-image test has no duplicate first captions, and the five-caption test
-already uses image-owner identities. No retrieval negatives enter the
-training objective. A full local checkpoint is saved as `final.ckpt`.
+The example computes R@1, R@5 and R@10 on the validation gallery before and
+after training. Each query has one positive identified by the paired image.
+LeVLJEPA scores predictions against opposite-modality embeddings, and CLIP
+scores image against text embeddings. The example writes metrics to
+`results.json` and saves a resumable `final.ckpt`.
 
-```bash
-python examples/levljepa_flickr8k.py \
-  --train-samples 1024 --val-samples 256 --epochs 30 --seed 42 \
-  --resume /absolute/path/to/final.ckpt \
-  --output outputs/levljepa-flickr8k-resumed
-```
+To continue an interrupted run, repeat its training command with the same data,
+preprocessing and learning-rate schedule. Set `--resume` to the checkpoint and
+give `--output` a fresh directory. The original protocol, results and checkpoint
+stay in their original directory. The example checks the total number of
+updates, warmup length and learning rates before training. A checkpoint that
+has reached its update budget has no remaining steps to resume.
 
-Keep the architecture/data arguments unchanged when resuming. Manager restores
-optimizer state and the step counter; the example's before metric then measures
-the loaded model. Resume is not claimed to reproduce stochastic augmentations
-bit-for-bit across restarts.
+The checkpoint carries the initial retrieval metrics and epoch history into the
+new report. For older `final.ckpt` files the example can recover these from the
+matching original `results.json`. If the earlier history is unavailable,
+`history_start_step` identifies the checkpoint step where the new measurements
+begin. Resuming restores the optimizer and scheduler. The shuffled data loader
+can visit samples in a different order after a restart.
 
-## Reference convention
+## Paired CC12M benchmarks
 
-The prediction term follows the pinned executable reference: elementwise-mean
-MSE, then an average of the two directions. A literal Euclidean-sum reading of
-paper Eq. (5) differs by a factor of `2*D` for common embedding width `D`, which
-changes the effective relative regularization weight. The implementation keeps
-the explicit code convention. The paper appendix and reference defaults also
-differ in learning rate, regularizer weights and predictor dropout; these
-reduced recipes do not claim to reproduce the published training run.
+From the repository root, follow `benchmarks/levljepa/README.md` to prepare the
+pinned CC12M subsets, train either method and evaluate the final checkpoints.
+The README lists the exact commands and recorded values for ADE20K segmentation,
+Oxford-IIIT Pets and FGVC-Aircraft linear probes, and development-set retrieval.
+The two 128k runs use pretraining seeds 42 and 44. The 1M runs use seed 42
+with separate 5,000- and 10,000-update schedules.
 
-An independent kernel-form/analytic-derivative check and a pinned-author
-20-update CPU FP32 comparison complement the training tests. Matching tiny
-model updates does not prove equivalence for every architecture and device.
+The benchmark runs the same public example with `--profile base` and
+`--manifest-root`. This selects ViT-B/16 at 224 pixels, 12-layer GPT-2,
+77 text tokens, 768-dimensional embeddings and 4,096 SIGReg directions.
+The data loader verifies image checksums and rejects overlap between the
+training and development splits. A separate random generator controls
+shuffling, and the run seed, epoch and sample index determine augmentation.
+Each training command checks the shared encoder and projection initializer
+before the first update. The full benchmark requires a BF16-capable CUDA GPU.
 
-## Fixed Flickr8k training evidence
-
-Four further CPU runs use both training shards: 5,999 unique training
-images after exact deduplication, 1,000 validation images, and
-1,000 independent test images after the fixed exact-image overlap and
-deduplication checks. Training samples one of the five captions for each
-visited image per epoch with `--caption-mode random`. Each epoch drops the
-incomplete final training batch. Seeds 42/43 use the same reduced architecture,
-optimizer and batch size as the paired control above, with 50 fixed epochs /
-4,650 optimizer steps. No pretrained weights, hyperparameter search or
-test-driven checkpoint selection are used.
-
-Validation keeps `caption_0`. After all four runs finish, the original final
-checkpoints are evaluated on all five test captions per image. Image-to-text
-retrieval has 5,000 text candidates and five owner-image positives;
-text-to-image has 1,000 image candidates and one owner-image positive.
-Random R@1 is approximately 0.100% in either direction.
-
-| Method | Seed | Test image→text R@1 | Test text→image R@1 | Test image→text R@5 | Test text→image R@5 |
-|---|---|---|---|---|---|
-| levljepa | 42 | 1.30% | 0.70% | 5.60% | 3.92% |
-| clip | 42 | 2.20% | 2.16% | 9.50% | 8.42% |
-| levljepa | 43 | 1.20% | 1.00% | 4.30% | 4.26% |
-| clip | 43 | 1.60% | 1.90% | 6.70% | 7.58% |
-
-Every final checkpoint reproduces its stored validation metrics after reload.
-Full-data LeVLJEPA seed 42 also resumes from
-4,650 to 4,743 steps,
-with finite state and matching optimizer, SIGReg and BatchNorm counters.
-These runs change both image count and caption diversity, so they do not
-isolate either factor. The previous 512-image and current 1,000-image
-validation galleries also differ. Two seeds and reduced, randomly initialized
-encoders do not establish paper-scale quality or general superiority.
-
-Reproduce each fixed method/seed training run with the complete pinned data:
-
-```bash
-python examples/levljepa_flickr8k.py \
-  --method levljepa --seed 42 --caption-mode random \
-  --train-samples 6000 --val-samples 1000 --batch-size 64 \
-  --epochs 50 --threads 2 --accelerator cpu \
-  --output /path/outside/test-working-directory/full-levljepa-seed42
-```
-
-Repeat with `--method clip` and seeds 42/43, using separate output directories.
-The example saves validation metrics; the five-caption test numbers above
-come from a separate final-checkpoint audit using the stated retrieval protocol.
+With the 128k recipe, LeVLJEPA scored higher than the paired CLIP control on
+ADE20K at both seeds. CLIP scored higher on ADE20K with the 1M/5,000 recipe,
+on both 128k seed-42 classification probes, and on 1M/10,000 development
+retrieval. The recipes change data volume, batch size and update count together.
+The segmentation protocol approximates the paper's evaluation.
 
 ## Reproducible frozen ADE20K probe
 
@@ -267,10 +179,15 @@ python examples/levljepa_ade20k.py \
   --output /results/ade-native-seed42 --seed 42
 ```
 
-Match `--width`, `--depth`, `--heads`, `--image-size` and `--patch-size` to the
-checkpoint. Strict state loading rejects mismatches. The CLIP control's native
-checkpoint uses the same `vision_encoder.*` prefix. For a random encoder use
-`--format random` without a checkpoint and retain the same architecture/seed.
+For a custom ViT, match `--width`, `--depth`, `--heads`, `--image-size` and
+`--patch-size` to the training configuration. Strict loading checks parameter
+names and tensor shapes. Different attention-head counts can use identical
+projection shapes while splitting the features differently. Read the original
+head count from the training configuration and pass it as `--heads`. When
+using `--timm-model`, the named timm architecture supplies the head count.
+The CLIP control's native checkpoint uses the same `vision_encoder.*` prefix.
+For a random encoder use `--format random` without a checkpoint and retain the
+same architecture and seed.
 
 A released author ViT-B/16 encoder can be used as an **evaluation positive
 control**, separately from our trained results:
@@ -307,149 +224,6 @@ Use a fresh output directory per run; existing results are not overwritten.
 `--limit-train`, `--limit-val`, `--epochs`, `--device cpu` and `--workers 0`
 support a bounded smoke check, which is not a full-data result.
 
-### Recorded limitations
-
-Earlier fixed CC3M-subset encoders (100,741 training images, seed 42) achieved
-3.8257% ADE20K mIoU for LeVLJEPA, 4.1407% for CLIP and 1.3311% for a trained
-head on random features, using 96px inputs and a 12×12 patch grid. Both
-pretrained models beat random features, but LeVLJEPA trails CLIP.
-
-The author-weight ViT-B/16 positive control achieved 28.0490% under a fixed
-224px/14×14 ImageNet-normalized diagnostic; a separately recorded CLIP-
-normalization check obtained 28.2547%. These are author pretrained weights,
-not our training results, and the head protocol is not an exact paper
-reproduction. Model capacity, pretraining data and input resolution all differ
-from our small encoders, so this comparison does not isolate one cause.
-
-A later CC12M subset used 250,000/10,000/10,000 train/validation/test pairs.
-Two fixed 20-epoch runs per objective gave LeVLJEPA test R@1 of 1.17–1.18%
-image→text and 1.10–1.19% text→image, versus CLIP 1.78–1.88% and 1.59–1.66%.
-A four-candidate-per-method lr/weight-decay search selected on final-epoch
-symmetric validation retrieval only; it did not produce a new independent
-test result. Its seed-42 selected R@1 was 1.34%/1.26% for LeVLJEPA and
-1.74%/1.44% for CLIP. Different gallery sizes and readouts prevent direct
-comparison with the Flickr or directional test percentages.
-
-These observations establish executable reduced training, not paper-scale
-quality or method superiority. Full datasets, weights, environments, raw
-predictions and exploratory experiment adapters remain outside the PR.
-
-## Full-capacity subset follow-up
-
-A separate seed-42 comparison used the pinned author repository's default
-architecture: ViT-B/16 at 224px, a 12-layer GPT-2 text encoder, 768-dimensional
-embeddings, 2,048-wide projection/prediction heads and 4,096 SIGReg projections.
-Both objectives trained from matched encoder/projection initialization on
-32,000 CC12M-subset pairs, using a true batch of 32 for 50,000 updates
-(1.6 million sample exposures each). This follows the repository-default
-profile, not the paper's full-scale training or the released DataComp weights.
-
-Final directional retrieval used a separate 1,000-pair validation gallery with
-one paired positive per query; random R@1 is 0.10%:
-
-| Method | Image-to-text R@1 | Text-to-image R@1 |
-|---|---:|---:|
-| LeVLJEPA | 0.40% | 0.60% |
-| CLIP control | 0.90% | 0.80% |
-
-Both final model-only checkpoints passed strict reload checks. These are
-single-seed validation results, not a new independent test or a controlled
-scaling comparison with the earlier reduced-encoder experiments.
-
-A no-update diagnostic used the first 512 training and first 512 validation
-pairs as equal-sized galleries:
-
-| Method | Training image/text R@1 | Validation image/text R@1 |
-|---|---:|---:|
-| LeVLJEPA | 12.50% / 23.44% | 0.98% / 1.17% |
-| CLIP control | 73.83% / 73.24% | 1.56% / 1.56% |
-
-Both methods show substantial training/validation gaps. In four augmented
-LeVLJEPA training-mode batches of 32 pairs, the weighted regularizer-to-
-prediction encoder-gradient norm ratio was 0.13-0.53 for vision and
-0.044-0.097 for text. The combined gradient did not oppose the prediction
-gradient in these batches. Feature variance and effective rank did not
-indicate a constant representation. These bounded checks support a
-poor-generalization diagnosis; they neither isolate its cause nor exclude
-other training or implementation problems.
-
-The initial two full-capacity ADE20K attempts failed before head training
-because the supplied relative output directory produced a rejected cache path.
-Corrected runs with absolute output paths completed: frozen linear-head mIoU
-was 0.9731% for LeVLJEPA and 1.3751% for CLIP. The failed attempts remain
-separate from these successful reruns. Both used the same head initialization,
-20 training epochs and native-resolution confusion metrics, with unchanged
-frozen backbones. This is an approximate head protocol, not paper reproduction.
-
-## Expanded-subset diagnosis and controlled follow-up
-
-A seed-42 follow-up expanded the training corpus to 128,000 CC12M-subset pairs
-while preserving the 1,000-pair validation gallery and the full-capacity
-repository-default architecture. Both methods used batch 32, 50,000 updates
-and 1.6 million exposures. This is still much smaller than the paper's
-pretraining, and the CLIP control is not an exact OpenCLIP reproduction.
-
-The initial comparison used peak LR 2e-4 for both objectives. A development-
-selected LeVLJEPA follow-up used LR 1e-4, as described below; all three runs
-used the same data, seed, batch size and fixed update/exposure budget.
-
-| Evaluation | LeVLJEPA LR 2e-4 | LeVLJEPA LR 1e-4 | Fixed CLIP control |
-|---|---:|---:|---:|
-| Validation image-to-text R@1 | 0.40% | 3.80% | 0.60% |
-| Validation text-to-image R@1 | 0.40% | 2.40% | 0.90% |
-| Pets frozen CLS test Top-1 | 4.3336% | 18.2066% | 8.2311% |
-| Aircraft frozen CLS test Top-1 | 1.8002% | 7.8008% | 4.8905% |
-| ADE20K frozen patch validation mIoU | 1.0030% | 3.2488% | 1.1091% |
-
-Classification used L2-normalized CLS features, training-only per-dimension
-standardization, a bias-free linear head, AdamW (LR 0.1, weight decay 1e-4),
-batch 4,096 and 50 fixed epochs. ADE used the same approximate 20-epoch head
-protocol as above. Confusion-derived metrics, identical control head
-initialization and frozen-backbone hashes were independently verified.
-Neither transfer task supports a paper-level representation-quality claim.
-
-The marginal embeddings retained diversity, but the predictor outputs had
-low effective rank from the first recorded 5,000-step validation onward.
-A no-update diagnostic recalibrated BatchNorm using only 1,024 training
-examples; LeVLJEPA validation R@1 remained 0.40% in both directions. BatchNorm
-running statistics alone therefore did not explain this gap. This diagnostic
-used BF16 encoders and FP32 heads, separately from the canonical BF16 metrics.
-High marginal effective rank does not establish semantic feature quality.
-
-Four fresh development-only ablations used the same data and initialization,
-5,000 updates, 1,000 warmup steps and a shortened cosine schedule. The baseline
-used LR 2e-4, symmetric SIGReg weights 0.02 and no predictor dropout. Each other
-case changed one factor; the cosine floor was one tenth of the peak LR and
-the warmup start LR remained 2e-6.
-
-| Changed factor | Image-to-text R@1 | Text-to-image R@1 | Mean bidirectional R@10 |
-|---|---:|---:|---:|
-| Short-run baseline | 0.20% | 0.10% | 3.50% |
-| Predictor dropout 0.1 | 0.70% | 0.60% | 4.20% |
-| SIGReg weights 0.01 each | 0.20% | 0.20% | 2.85% |
-| Peak LR 1e-4 | 1.10% | 0.40% | 8.05% |
-
-The lower-LR case met a predeclared development continuation gate: at least
-0.5 percentage points improvement in mean bidirectional R@1, 2 points in
-mean R@10, and positive pairing margins. The selected LR 1e-4 completed a
-fixed 50,000-step confirmation; its final checkpoint produced the follow-up
-results in the table above. Image/text R@10 was 17.30%/16.60%, versus
-7.10%/6.80% for the fixed CLIP control. Strict model-only reload and SHA256
-backup checks passed. Classification and ADE used the same frozen encoder
-hash; confusion metrics, head initializers and split identities were checked.
-
-The confirmation used an A6000 because the earlier L40S was unavailable;
-this is update-matched rather than hardware/FLOP-matched. LeVLJEPA's LR was
-selected on development data, whereas this CLIP control retained its fixed
-LR 2e-4. The single-seed improvement over this control does not establish
-universal method superiority. No held-out retrieval test or downstream test
-labels were used to choose the pretraining variant. The paper's LeVLJEPA
-Pets/Aircraft linear-probe accuracy is 81.28%/46.38%, and ADE20K mIoU is
-23.15%; the follow-up remains far below these differently pretrained models.
-The paper has no directly comparable 1,000-gallery retrieval R@1 result.
-Training data, model weights and local experimental adapters remain outside
-the contribution.
-
 ## Verification
 
 Run tests from a disposable working directory: repository test fixtures may
@@ -475,9 +249,7 @@ The tests cover detached targets, formula/gradient agreement, half/bfloat16
 quadrature constants, padding, composable/native parity, full-state resume,
 real CPU gloo, MPS and two-GPU NCCL/SyncBatchNorm where available. ADE checks
 independently verify label mapping, void exclusion and perfect native-mask
-confusion counts. GPU-only tests skip on CPU/Mac; local passes are not GitHub
-CI results. Unrelated upstream fixture fixes are excluded from this method
-contribution, so no clean full-repository result is claimed.
+confusion counts.
 
 ## Sources
 
@@ -485,18 +257,3 @@ contribution, so no clean full-repository result is claimed.
 - [Paper](https://arxiv.org/html/2607.00784v1)
 - [Flickr8k mirror revision](https://huggingface.co/datasets/jxie/flickr8k/tree/56f58c967835f7c508d684f36bd7897cca9d7634)
 - [ADE20K dataset and download reference](https://github.com/CSAILVision/semantic-segmentation-pytorch/blob/master/download_ADE20K.sh)
-
-
-### Predictor dropout and recipe scope
-
-`LeVLJEPA(..., predictor_dropout=0.1)` enables the dropout probability
-reported for the paper's cross-modal predictors. The default remains `0.0`,
-matching the public default configuration and existing experiments. Dropout
-applies only to predictors; pre-projection heads remain unchanged. Parameter
-and BatchNorm buffer keys are identical across these settings, so existing
-zero-dropout state dictionaries load strictly. Inference requires `.eval()`.
-
-Changing dropout alone does not reproduce the paper's data, batch statistics,
-learning rate or regularization recipe. Report these separately. Two independent
-single-GPU controls do not form a distributed statistical batch, and gradient
-accumulation does not combine their SIGReg or BatchNorm statistics.

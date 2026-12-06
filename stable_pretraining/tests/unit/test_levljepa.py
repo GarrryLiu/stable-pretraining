@@ -333,6 +333,56 @@ def test_example_rejects_incompatible_resume_scheduler(
     assert "checkpoint's scheduler family" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(
+    ("warmup", "requested", "setting"),
+    [
+        (False, ["--max-steps=12"], "T_max"),
+        (True, ["--max-steps=12", "--warmup-steps=1"], "max_steps"),
+        (True, ["--max-steps=8", "--warmup-fraction=0.25"], "warmup_steps"),
+        (
+            True,
+            ["--max-steps=8", "--warmup-steps=1", "--warmup-start-lr=0.00001"],
+            "warmup_start_lr",
+        ),
+        (False, ["--max-steps=8", "--lr=0.0001"], "peak LR"),
+    ],
+)
+def test_resume_rejects_changed_lr_schedule_before_loading_data(
+    tmp_path, monkeypatch, capsys, warmup, requested, setting
+):
+    import sys
+
+    from examples import levljepa_flickr8k as example
+    from stable_pretraining.optim.lr_scheduler import LinearWarmupCosineAnnealingLR
+
+    optimizer = torch.optim.AdamW([nn.Parameter(torch.ones(1))], lr=2e-4)
+    scheduler = (
+        LinearWarmupCosineAnnealingLR(optimizer, 1, 8, 2e-6, 2e-5)
+        if warmup
+        else torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=8)
+    )
+    checkpoint = tmp_path / "resume.ckpt"
+    torch.save(
+        {"global_step": 4, "lr_schedulers": [scheduler.state_dict()]}, checkpoint
+    )
+    output = tmp_path / "new"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["example", f"--resume={checkpoint}", f"--output={output}", *requested],
+    )
+    monkeypatch.setattr(
+        example.AutoTokenizer,
+        "from_pretrained",
+        lambda *a, **kw: pytest.fail("loaded tokenizer"),
+    )
+    with pytest.raises(SystemExit) as error:
+        example.main()
+    assert error.value.code == 2
+    assert f"{setting} mismatch" in capsys.readouterr().err
+    assert not output.exists()
+
+
 def test_sigreg_pairwise_kernel_value_and_analytic_gradient():
     """Check the EP expansion without forming empirical characteristic means."""
     from stable_pretraining.losses.levljepa import _SlicedGaussianRegularizer
@@ -412,6 +462,27 @@ def test_explicit_low_precision_module_keeps_fp32_quadrature(dtype):
         torch.testing.assert_close(observed, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    "default_dtype", [torch.float16, torch.bfloat16, torch.float64]
+)
+def test_sigreg_quadrature_ignores_global_default_dtype(default_dtype):
+    from stable_pretraining.losses.levljepa import _SlicedGaussianRegularizer
+
+    embedding = torch.tensor([[-1.0, 0.5], [2.0, 1.0]], dtype=torch.float32)
+    previous_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float32)
+        expected = _SlicedGaussianRegularizer(8, 17, False, 19).eval()(embedding)
+        torch.set_default_dtype(default_dtype)
+        regularizer = _SlicedGaussianRegularizer(8, 17, False, 19).eval()
+        assert regularizer.t.dtype == torch.float32
+        torch.testing.assert_close(regularizer(embedding), expected, rtol=0, atol=0)
+        regularizer.half()
+        torch.testing.assert_close(regularizer(embedding), expected, rtol=0, atol=0)
+    finally:
+        torch.set_default_dtype(previous_dtype)
+
+
 @pytest.mark.parametrize("width", [3, 7])
 def test_prediction_reduction_is_elementwise_mean_and_directional_average(width):
     """Fix the executable convention explicitly; do not silently use summed MSE."""
@@ -482,3 +553,428 @@ def test_predictor_dropout_only_changes_predictors():
     model.eval()
     model(make_batch(), "predict")["image_prediction"].sum().backward()
     assert model.vision_encoder.weight.grad is not None
+
+
+class ManifestTokenizer:
+    """Offline tokenizer contract for example data and training regression tests."""
+
+    eos_token_id = 0
+
+    def __len__(self):
+        return 16
+
+    def __call__(self, captions, **kwargs):
+        return {"input_ids": [[1, 2, 3][: kwargs["max_length"]] for _ in captions]}
+
+
+def _manifest_fixture(tmp_path):
+    import hashlib
+    import json
+
+    from PIL import Image
+
+    root = tmp_path / "pairs"
+    (root / "images").mkdir(parents=True)
+    rows = []
+    for index in range(6):
+        path = root / "images" / f"{index}.png"
+        Image.new("RGB", (20, 20), (index * 30, 40, 80)).save(path)
+        rows.append(
+            {
+                "file": path.name,
+                "caption": "same caption is allowed for different images",
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            }
+        )
+    (root / "train.json").write_text(json.dumps(rows[:4]))
+    (root / "validation.json").write_text(json.dumps(rows[4:]))
+    return root
+
+
+def test_manifest_pairs_verify_identity_eos_and_isolate_augmentation_rng(tmp_path):
+    from examples.levljepa_flickr8k import ManifestPairs
+
+    root = _manifest_fixture(tmp_path)
+    pairs = ManifestPairs(root, "train", ManifestTokenizer(), 4, 16, 6, 42)
+    assert not hasattr(pairs, "images")
+    assert len(set(pairs.fingerprints)) == 4
+    state = torch.random.get_rng_state()
+    first = pairs[0]
+    assert torch.equal(state, torch.random.get_rng_state())
+    torch.rand(100)
+    torch.testing.assert_close(first["image"], pairs[0]["image"])
+    assert first["input_ids"].tolist() == [1, 2, 3, 0, 0, 0]
+    assert first["attention_mask"].tolist() == [1, 1, 1, 1, 0, 0]
+    assert first["image"].shape == (3, 16, 16)
+    val = ManifestPairs(root, "validation", ManifestTokenizer(), 2, 16, 6, 42)
+    assert not set(pairs.fingerprints) & set(val.fingerprints)
+
+
+@pytest.mark.parametrize("problem", ["checksum", "duplicate", "escape", "caption"])
+def test_manifest_pairs_reject_corrupt_or_ambiguous_data(tmp_path, problem):
+    import json
+
+    from examples.levljepa_flickr8k import ManifestPairs
+
+    root = _manifest_fixture(tmp_path)
+    manifest = root / "train.json"
+    rows = json.loads(manifest.read_text())
+    if problem == "checksum":
+        rows[0]["sha256"] = "0" * 64
+    elif problem == "duplicate":
+        rows[1] = rows[0]
+    elif problem == "escape":
+        rows[0]["file"] = "../outside.png"
+    else:
+        rows[0]["caption"] = " "
+    manifest.write_text(json.dumps(rows))
+    with pytest.raises(ValueError):
+        ManifestPairs(root, "train", ManifestTokenizer(), 4, 16, 6, 42)
+
+
+@pytest.fixture
+def run_manifest_example(tmp_path, monkeypatch):
+    import sys
+
+    from examples import levljepa_flickr8k as example
+
+    root = _manifest_fixture(tmp_path)
+    monkeypatch.setattr(
+        example.AutoTokenizer, "from_pretrained", lambda *a, **kw: ManifestTokenizer()
+    )
+    previous_threads = torch.get_num_threads()
+
+    def run(output, *options):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "levljepa_flickr8k.py",
+                f"--manifest-root={root}",
+                f"--output={output}",
+                "--train-samples=4",
+                "--val-samples=2",
+                "--batch-size=2",
+                "--width=8",
+                "--layers=1",
+                "--image-size=16",
+                "--text-length=6",
+                "--projections=4",
+                "--accelerator=cpu",
+                "--threads=1",
+                *options,
+            ],
+        )
+        example.main()
+
+    yield run
+    torch.set_num_threads(previous_threads)
+
+
+def test_manifest_example_trains_both_methods_with_shared_initialization(
+    tmp_path, monkeypatch, run_manifest_example
+):
+    import json
+
+    from examples import levljepa_flickr8k as example
+
+    reports = []
+    traces = []
+    original_getitem = example.ManifestPairs.__getitem__
+
+    def record_sample(dataset, index):
+        if len(dataset) == 4:
+            traces[-1].append(index)
+        return original_getitem(dataset, index)
+
+    monkeypatch.setattr(example.ManifestPairs, "__getitem__", record_sample)
+    for method in ("levljepa", "clip"):
+        traces.append([])
+        output = tmp_path / method
+        run_manifest_example(
+            output,
+            f"--method={method}",
+            "--max-steps=4",
+            "--warmup-steps=1",
+            "--warmup-start-lr=0.000002",
+        )
+        report = json.loads((output / "results.json").read_text())
+        checkpoint = torch.load(output / "final.ckpt", weights_only=False)
+        assert report["global_step"] == checkpoint["global_step"] == 4
+        assert checkpoint["optimizer_states"] and checkpoint["lr_schedulers"]
+        assert report["data"]["train_samples"] == 4
+        assert "image_to_text_r10" in report["after"]
+        assert all(
+            torch.isfinite(torch.tensor(row["loss"])) for row in report["epochs"]
+        )
+        reports.append(report)
+    assert (
+        reports[0]["shared_initializer_sha256"]
+        == reports[1]["shared_initializer_sha256"]
+    )
+    assert reports[0]["data"] == reports[1]["data"]
+    assert len(traces[0]) == 8
+    assert traces[0] == traces[1]
+
+
+def test_manifest_example_rejects_initializer_mismatch_before_training(
+    tmp_path, monkeypatch
+):
+    import sys
+
+    from examples import levljepa_flickr8k as example
+
+    root = _manifest_fixture(tmp_path)
+    monkeypatch.setattr(
+        example.AutoTokenizer, "from_pretrained", lambda *a, **kw: ManifestTokenizer()
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "example",
+            "--manifest-root",
+            str(root),
+            "--train-samples",
+            "4",
+            "--val-samples",
+            "2",
+            "--batch-size",
+            "2",
+            "--width",
+            "8",
+            "--layers",
+            "1",
+            "--image-size",
+            "16",
+            "--text-length",
+            "6",
+            "--projections",
+            "4",
+            "--threads",
+            "1",
+            "--max-steps",
+            "1",
+            "--output",
+            str(tmp_path / "mismatch"),
+            "--expected-shared-sha256",
+            "0" * 64,
+        ],
+    )
+    with pytest.raises(ValueError, match="shared initializer SHA256 mismatch"):
+        example.main()
+    assert not (tmp_path / "mismatch" / "final.ckpt").exists()
+
+
+@pytest.fixture
+def interrupted_run(tmp_path, monkeypatch, run_manifest_example, request):
+    from examples import levljepa_flickr8k as example
+
+    epoch_end = example.LossHistory.on_train_epoch_end
+
+    def stop_after_epoch(history, trainer, module):
+        epoch_end(history, trainer, module)
+        trainer.should_stop = True
+
+    output = tmp_path / "interrupted"
+    schedule = getattr(request, "param", ("--warmup-steps=1",))
+    with monkeypatch.context() as patch:
+        patch.setattr(example.LossHistory, "on_train_epoch_end", stop_after_epoch)
+        run_manifest_example(output, "--max-steps=4", *schedule)
+    return output
+
+
+@pytest.mark.parametrize(
+    "history_source",
+    ["checkpoint", "legacy_report", "legacy_checkpoint", "unrelated_report"],
+)
+def test_resume_preserves_history_and_source_files(
+    tmp_path, run_manifest_example, interrupted_run, history_source
+):
+    import json
+    import shutil
+
+    from examples import levljepa_flickr8k as example
+
+    source = tmp_path / "source"
+    source.mkdir()
+    checkpoint = source / "final.ckpt"
+    report = json.loads((interrupted_run / "results.json").read_text())
+    assert report["global_step"] == 2 and len(report["epochs"]) == 1
+    if history_source == "checkpoint":
+        shutil.copyfile(interrupted_run / "final.ckpt", checkpoint)
+    else:
+        state = torch.load(interrupted_run / "final.ckpt", weights_only=False)
+        state["callbacks"].pop(example.LossHistory().state_key, None)
+        torch.save(state, checkpoint)
+        if history_source in ("legacy_report", "unrelated_report"):
+            report.pop("history_start_step", None)
+            prior = copy.deepcopy(report)
+            if history_source == "unrelated_report":
+                prior["data"]["val_image_hashes"] = []
+            (source / "results.json").write_text(json.dumps(prior))
+    original = {p: p.read_bytes() for p in source.iterdir()}
+
+    output = tmp_path / "continued"
+    run_manifest_example(
+        output, f"--resume={checkpoint}", "--epochs=2", "--warmup-fraction=0.25"
+    )
+    result = json.loads((output / "results.json").read_text())
+    final = torch.load(output / "final.ckpt", weights_only=False)
+    assert result["global_step"] == final["global_step"] == 4
+    assert (
+        final["lr_schedulers"][0]["last_epoch"]
+        == final["lr_schedulers"][0]["max_steps"]
+        == 4
+    )
+    if history_source in ("legacy_checkpoint", "unrelated_report"):
+        assert result["history_start_step"] == 2
+        assert result["before"] == report["after"]
+        assert [row["epoch"] for row in result["epochs"]] == [1]
+    else:
+        assert result["history_start_step"] == 0
+        assert result["before"] == report["before"]
+        assert result["epochs"][:1] == report["epochs"]
+        assert [row["epoch"] for row in result["epochs"]] == [0, 1]
+    assert {p: p.read_bytes() for p in source.iterdir()} == original
+
+
+@pytest.mark.parametrize("interrupted_run", [()], indirect=True, ids=["cosine"])
+def test_resume_continues_plain_cosine(
+    tmp_path, monkeypatch, run_manifest_example, interrupted_run
+):
+    import json
+
+    from examples import levljepa_flickr8k as example
+
+    data_epochs = []
+    get_sample = example.ManifestPairs.__getitem__
+
+    def observe_epoch(dataset, index):
+        if len(dataset) == 4:
+            data_epochs.append(dataset.epoch)
+        return get_sample(dataset, index)
+
+    monkeypatch.setattr(example.ManifestPairs, "__getitem__", observe_epoch)
+    output = tmp_path / "continued"
+    run_manifest_example(
+        output, "--max-steps=4", f"--resume={interrupted_run / 'final.ckpt'}"
+    )
+    state = torch.load(output / "final.ckpt", weights_only=False)
+    scheduler = state["lr_schedulers"][0]
+    assert scheduler["last_epoch"] == scheduler["T_max"] == state["global_step"] == 4
+    assert state["optimizer_states"][0]["param_groups"][0]["lr"] == pytest.approx(
+        scheduler["eta_min"]
+    )
+    assert data_epochs == [1] * 4
+    assert [
+        e["epoch"] for e in json.loads((output / "results.json").read_text())["epochs"]
+    ] == [0, 1]
+
+
+def test_resume_rejects_invalid_requests_without_writing(
+    tmp_path, capsys, run_manifest_example, interrupted_run
+):
+    artifacts = [
+        interrupted_run / name
+        for name in ("protocol.json", "results.json", "final.ckpt")
+    ]
+    original = [p.read_bytes() for p in artifacts]
+    resume = f"--resume={interrupted_run / 'final.ckpt'}"
+    options = ("--max-steps=4", "--warmup-steps=1")
+    with pytest.raises(SystemExit):
+        run_manifest_example(interrupted_run, resume, *options)
+    assert "fresh --output" in capsys.readouterr().err
+    invalid = tmp_path / "invalid"
+    with pytest.raises(RuntimeError, match="size mismatch"):
+        run_manifest_example(invalid, resume, *options, "--width=12")
+    assert not invalid.exists()
+    with pytest.raises(SystemExit):
+        run_manifest_example(invalid, resume, "--epochs=3", "--warmup-steps=1")
+    assert "max_steps mismatch" in capsys.readouterr().err
+    assert not invalid.exists()
+    completed = tmp_path / "completed"
+    run_manifest_example(completed, resume, *options)
+    complete_files = {p: p.read_bytes() for p in completed.iterdir() if p.is_file()}
+    for destination in (completed, invalid):
+        with pytest.raises(SystemExit):
+            run_manifest_example(
+                destination, f"--resume={completed / 'final.ckpt'}", *options
+            )
+        assert "no training steps remaining" in capsys.readouterr().err
+    assert not invalid.exists()
+    assert {
+        p: p.read_bytes() for p in completed.iterdir() if p.is_file()
+    } == complete_files
+    assert [p.read_bytes() for p in artifacts] == original
+
+
+def test_incomplete_output_keeps_its_original_protocol(
+    tmp_path, capsys, run_manifest_example
+):
+    output = tmp_path / "incomplete"
+    output.mkdir()
+    protocol = output / "protocol.json"
+    protocol.write_bytes(b"original protocol")
+    with pytest.raises(SystemExit):
+        run_manifest_example(output, "--max-steps=4")
+    assert "fresh --output" in capsys.readouterr().err
+    assert list(output.iterdir()) == [protocol]
+    assert protocol.read_bytes() == b"original protocol"
+
+
+def test_resume_includes_batches_recorded_before_an_epoch_checkpoint():
+    from examples.levljepa_flickr8k import LossHistory
+
+    trainer = SimpleNamespace(
+        global_step=0,
+        num_training_batches=2,
+        train_dataloader=SimpleNamespace(dataset=SimpleNamespace()),
+    )
+    module = SimpleNamespace(training=True)
+    first = LossHistory()
+    first.on_train_epoch_start(trainer, module)
+    first.on_train_batch_end(trainer, module, {"loss": torch.tensor(3.0)}, {}, 0)
+    resumed = LossHistory()
+    resumed.load_state_dict(first.state_dict())
+    trainer.global_step = 1
+    resumed.on_train_epoch_start(trainer, module)
+    resumed.on_train_batch_end(trainer, module, {"loss": torch.tensor(1.0)}, {}, 1)
+    resumed.on_train_epoch_end(trainer, module)
+    assert resumed.epochs == [{"epoch": 0, "loss": 2.0}]
+
+
+def test_manifest_example_rejects_train_validation_overlap(tmp_path, monkeypatch):
+    import json
+    import sys
+
+    from examples import levljepa_flickr8k as example
+
+    root = _manifest_fixture(tmp_path)
+    (root / "validation.json").write_text(
+        json.dumps(json.loads((root / "train.json").read_text())[:2])
+    )
+    monkeypatch.setattr(
+        example.AutoTokenizer, "from_pretrained", lambda *a, **kw: ManifestTokenizer()
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "example",
+            "--manifest-root",
+            str(root),
+            "--train-samples",
+            "4",
+            "--val-samples",
+            "2",
+            "--batch-size",
+            "2",
+            "--threads",
+            "1",
+            "--output",
+            str(tmp_path / "overlap"),
+        ],
+    )
+    with pytest.raises(ValueError, match="train/validation image overlap"):
+        example.main()

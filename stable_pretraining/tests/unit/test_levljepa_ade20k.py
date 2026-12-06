@@ -1,18 +1,22 @@
 """Independent label and frozen-probe metric checks."""
 
+import json
+import os
 import runpy
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 from PIL import Image
+from timm.models.vision_transformer import VisionTransformer
 from torch import nn
 
 pytestmark = pytest.mark.unit
-EXAMPLE = runpy.run_path(
-    str(Path(__file__).resolve().parents[3] / "examples" / "levljepa_ade20k.py")
-)
+EXAMPLE_PATH = Path(__file__).resolve().parents[3] / "examples" / "levljepa_ade20k.py"
+EXAMPLE = runpy.run_path(str(EXAMPLE_PATH))
 
 
 def test_ade_labels_keep_last_class_and_ignore_both_void_values():
@@ -47,3 +51,51 @@ def test_frozen_probe_scores_perfect_native_mask_and_ignores_void(tmp_path):
     confusion = torch.tensor(result["confusion"])
     assert confusion.sum() == 2
     assert confusion[0, 0] == confusion[1, 1] == 1
+
+
+def test_native_probe_writes_to_relative_output(tmp_path, monkeypatch):
+    for split in ("training", "validation"):
+        image = tmp_path / "ade" / "images" / split / "one.jpg"
+        mask = tmp_path / "ade" / "annotations" / split / "one.png"
+        image.parent.mkdir(parents=True)
+        mask.parent.mkdir(parents=True)
+        Image.new("RGB", (12, 10)).save(image)
+        Image.new("L", (12, 10), color=1).save(mask)
+
+    run = Path("runs/128k-42-levljepa")
+    (tmp_path / run).mkdir(parents=True)
+    encoder = VisionTransformer(
+        img_size=16, patch_size=8, embed_dim=16, depth=1, num_heads=2, num_classes=0
+    )
+    state = {f"vision_encoder.{k}": v for k, v in encoder.state_dict().items()}
+    torch.save({"state_dict": state}, tmp_path / run / "final.ckpt")
+
+    monkeypatch.setenv("PYTHONPATH", str(EXAMPLE_PATH.parents[1]), prepend=os.pathsep)
+    subprocess.run(
+        [
+            sys.executable,
+            str(EXAMPLE_PATH),
+            "--data=ade",
+            f"--checkpoint={run}/final.ckpt",
+            f"--output={run}/ade",
+            "--format=native",
+            "--image-size=16",
+            "--patch-size=8",
+            "--width=16",
+            "--depth=1",
+            "--heads=2",
+            "--epochs=1",
+            "--workers=0",
+            "--device=cpu",
+        ],
+        cwd=tmp_path,
+        check=True,
+        timeout=120,
+    )
+    output = tmp_path / run / "ade"
+    result = json.loads((output / "results.json").read_text())
+    assert result["steps"] == 1
+    assert result["frozen_encoder_sha256"] == EXAMPLE["_state_hash"](encoder)
+    assert result["frozen_encoder_unchanged"]
+    assert sum(map(sum, result["confusion"])) == 12 * 10
+    assert (output / "head.pt").is_file()

@@ -28,7 +28,7 @@ class _SlicedGaussianRegularizer(nn.Module):
         self.num_projections = num_projections
         self.distributed = distributed
         self.seed = seed
-        t = torch.linspace(0, 3, num_knots)
+        t = torch.linspace(0, 3, num_knots, dtype=torch.float32)
         phi = torch.exp(-t.square() / 2)
         weights = torch.full_like(t, 6 / (num_knots - 1))
         weights[[0, -1]] /= 2
@@ -63,7 +63,9 @@ class _SlicedGaussianRegularizer(nn.Module):
             if self.t.dtype != torch.float32:
                 # .half()/.bfloat16() round buffers before autocast is disabled.
                 # Reconstruct quadrature constants rather than upcast rounded ones.
-                t = torch.linspace(0, 3, self.t.numel(), device=embedding.device)
+                t = torch.linspace(
+                    0, 3, self.t.numel(), device=embedding.device, dtype=torch.float32
+                )
                 phi = torch.exp(-t.square() / 2)
                 weights = torch.full_like(t, 6 / (t.numel() - 1))
                 weights[[0, -1]] /= 2
