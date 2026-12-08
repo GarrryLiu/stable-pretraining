@@ -784,9 +784,46 @@ def interrupted_run(tmp_path, monkeypatch, run_manifest_example, request):
     return output
 
 
+@pytest.mark.parametrize("change", ["caption", "order"])
+def test_resume_rejects_changed_validation_pairs(
+    tmp_path, run_manifest_example, interrupted_run, change
+):
+    import json
+
+    manifest = tmp_path / "pairs" / "validation.json"
+    rows = json.loads(manifest.read_text())
+    if change == "caption":
+        rows[0]["caption"] = "a different caption for the same image"
+    else:
+        rows.reverse()
+    manifest.write_text(json.dumps(rows))
+
+    checkpoint = interrupted_run / "final.ckpt"
+    files = [
+        checkpoint,
+        interrupted_run / "protocol.json",
+        interrupted_run / "results.json",
+    ]
+    original = [path.read_bytes() for path in files]
+    output = tmp_path / "continued"
+    with pytest.raises(ValueError, match="validation data changed"):
+        run_manifest_example(
+            output, "--max-steps=4", "--warmup-steps=1", f"--resume={checkpoint}"
+        )
+    assert not output.exists()
+    assert [path.read_bytes() for path in files] == original
+
+
 @pytest.mark.parametrize(
     "history_source",
-    ["checkpoint", "legacy_report", "legacy_checkpoint", "unrelated_report"],
+    [
+        "checkpoint",
+        "legacy_report",
+        "legacy_checkpoint",
+        "unverified_callback",
+        "legacy_resumed",
+        "unrelated_report",
+    ],
 )
 def test_resume_preserves_history_and_source_files(
     tmp_path, run_manifest_example, interrupted_run, history_source
@@ -805,11 +842,19 @@ def test_resume_preserves_history_and_source_files(
         shutil.copyfile(interrupted_run / "final.ckpt", checkpoint)
     else:
         state = torch.load(interrupted_run / "final.ckpt", weights_only=False)
-        state["callbacks"].pop(example.LossHistory().state_key, None)
+        key = example.LossHistory().state_key
+        if history_source == "unverified_callback":
+            del state["callbacks"][key]["validation_sha256"]
+        else:
+            state["callbacks"].pop(key)
         torch.save(state, checkpoint)
-        if history_source in ("legacy_report", "unrelated_report"):
+        if history_source in ("legacy_report", "legacy_resumed", "unrelated_report"):
             report.pop("history_start_step", None)
             prior = copy.deepcopy(report)
+            prior["data"].pop("validation_sha256")
+            if history_source == "legacy_resumed":
+                prior["config"]["resume"] = "older.ckpt"
+                prior["history_start_step"] = 0
             if history_source == "unrelated_report":
                 prior["data"]["val_image_hashes"] = []
             (source / "results.json").write_text(json.dumps(prior))
@@ -827,7 +872,12 @@ def test_resume_preserves_history_and_source_files(
         == final["lr_schedulers"][0]["max_steps"]
         == 4
     )
-    if history_source in ("legacy_checkpoint", "unrelated_report"):
+    if history_source in (
+        "legacy_checkpoint",
+        "unverified_callback",
+        "legacy_resumed",
+        "unrelated_report",
+    ):
         assert result["history_start_step"] == 2
         assert result["before"] == report["after"]
         assert [row["epoch"] for row in result["epochs"]] == [1]

@@ -33,6 +33,17 @@ from transformers import AutoTokenizer, GPT2Config, GPT2Model
 import stable_pretraining as spt
 
 
+def _validation_digest(fingerprints, captions, ids, mask, image_size):
+    """Identify the ordered evaluation pairs and their model inputs."""
+    digest = hashlib.sha256()
+    for image, caption in zip(fingerprints, captions, strict=True):
+        digest.update(json.dumps([image, caption]).encode() + b"\n")
+    digest.update(json.dumps([image_size, list(ids.shape)]).encode())
+    digest.update(ids.numpy().tobytes())
+    digest.update(mask.numpy().tobytes())
+    return digest.hexdigest()
+
+
 class CaptionPairs(Dataset):
     """Cache a small image-level subset, with an explicit final EOS token.
 
@@ -96,6 +107,10 @@ class CaptionPairs(Dataset):
             sequence = content + [tokenizer.eos_token_id]
             self.ids[index, : len(sequence)] = torch.tensor(sequence)
             self.mask[index, : len(sequence)] = 1
+        if not training:
+            self.validation_sha256 = _validation_digest(
+                self.fingerprints, self.captions, self.ids, self.mask, image_size
+            )
         count = 5 if self.random_captions else 1
         self.ids = self.ids.reshape(len(self.images), count, max_length)
         self.mask = self.mask.reshape(len(self.images), count, max_length)
@@ -196,6 +211,10 @@ class ManifestPairs(Dataset):
             sequence = content + [tokenizer.eos_token_id]
             self.ids[index, : len(sequence)] = torch.tensor(sequence)
             self.mask[index, : len(sequence)] = 1
+        if split == "validation":
+            self.validation_sha256 = _validation_digest(
+                self.fingerprints, captions, self.ids, self.mask, image_size
+            )
         self.seed, self.epoch = seed, 0
         spatial = (
             [
@@ -267,7 +286,8 @@ def clip_forward(
 class LossHistory(Callback):
     """Record batch-averaged epoch components for a local experiment report."""
 
-    def __init__(self) -> None:
+    def __init__(self, validation_sha256: str | None = None) -> None:
+        self.validation_sha256 = validation_sha256
         self.before = None
         self.start_step = 0
         self.epochs = []
@@ -277,6 +297,7 @@ class LossHistory(Callback):
 
     def state_dict(self) -> dict:
         return {
+            "validation_sha256": self.validation_sha256,
             "before": self.before,
             "start_step": self.start_step,
             "epochs": self.epochs,
@@ -286,6 +307,13 @@ class LossHistory(Callback):
         }
 
     def load_state_dict(self, state_dict: dict) -> None:
+        # Lightning also calls this for old checkpoints after the example has
+        # recovered a verified report or measured a fresh baseline.
+        if (
+            state_dict.get("validation_sha256") is None
+            and self.validation_sha256 is not None
+        ):
+            return
         self.before = state_dict["before"]
         self.start_step = state_dict["start_step"]
         self.epochs = state_dict["epochs"]
@@ -306,12 +334,31 @@ class LossHistory(Callback):
             return
         data = prior.get("data", {})
         config = prior.get("config", {})
+        if (
+            prior.get("global_step") != self.start_step
+            or config.get("method", "levljepa") != method
+        ):
+            return
+        identity = data.get("validation_sha256")
+        if identity is not None:
+            if identity != self.validation_sha256:
+                raise ValueError("validation data changed since the checkpoint")
+        else:
+            # Old manifest reports identify raw captions via the full manifest
+            # hash and identify the selected prefix via the image hashes below.
+            # A legacy resumed report may itself have inherited a baseline from
+            # different captions. Its current manifest cannot attest to that baseline.
+            if config.get("resume"):
+                return
+            old_manifest = (data.get("manifest_sha256") or {}).get("validation")
+            if not old_manifest or not hasattr(val, "manifest_sha256"):
+                return
+            if old_manifest != val.manifest_sha256:
+                raise ValueError("validation manifest changed since the checkpoint")
         # Older resumed reports measured their baseline at an unrecorded step.
         start = prior.get("history_start_step", None if config.get("resume") else 0)
         if (
             start is not None
-            and prior.get("global_step") == self.start_step
-            and config.get("method", "levljepa") == method
             and data.get("train_image_hashes") == train.fingerprints
             and data.get("val_image_hashes") == val.fingerprints
             and isinstance(prior.get("before"), dict)
@@ -793,14 +840,18 @@ def main() -> None:
         and shared.hexdigest() != args.expected_shared_sha256
     ):
         raise ValueError("shared initializer SHA256 mismatch; training was not started")
-    history = LossHistory()
+    history = LossHistory(val.validation_sha256)
     checkpoint_has_history = False
     if resume_checkpoint is not None:
         model.load_state_dict(resume_checkpoint["state_dict"])
         history.start_step = resume_checkpoint["global_step"]
-        checkpoint_has_history = history.state_key in resume_checkpoint.get(
-            "callbacks", {}
+        saved_history = resume_checkpoint.get("callbacks", {}).get(
+            history.state_key, {}
         )
+        saved_identity = saved_history.get("validation_sha256")
+        checkpoint_has_history = saved_identity is not None
+        if checkpoint_has_history and saved_identity != val.validation_sha256:
+            raise ValueError("validation data changed since the checkpoint")
         del resume_checkpoint
         if not checkpoint_has_history:
             history._read_legacy_report(args.resume, train, val, args.method)
@@ -872,6 +923,7 @@ def main() -> None:
             "val_samples": len(val),
             "train_image_hashes": train.fingerprints,
             "val_image_hashes": val.fingerprints,
+            "validation_sha256": val.validation_sha256,
             "caption_column": (
                 "caption"
                 if args.manifest_root
